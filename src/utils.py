@@ -91,7 +91,7 @@ async def process_page(azure_cosmos, database_name, scraper_name, record):
                 for attempt in range(3):
                     try:
                         await page.goto(url, wait_until=wait_until, timeout=30000)
-			if scraper_name == "eventbrite_events":
+                        if scraper_name == "eventbrite_events":
                             await page.wait_for_selector("script#__NEXT_DATA__", state="attached", timeout=10000)
                         break  # success
                     except Exception as e:
