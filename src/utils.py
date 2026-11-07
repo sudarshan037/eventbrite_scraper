@@ -80,7 +80,7 @@ async def process_page(azure_cosmos, database_name, scraper_name, record):
             # await page.route("**/*.{woff,woff2,ttf,otf}", block_unwanted)  # Block fonts
 
             # Apply stealth mode
-            if scraper_name in ["letsdo_links", "classpass_links", "eventbrite_events"]:
+            if scraper_name in ["letsdo_links", "classpass_links"]:
                 wait_until = "networkidle"
             else:
                 wait_until = "domcontentloaded"
@@ -91,6 +91,8 @@ async def process_page(azure_cosmos, database_name, scraper_name, record):
                 for attempt in range(3):
                     try:
                         await page.goto(url, wait_until=wait_until, timeout=30000)
+			if scraper_name == "eventbrite_events":
+                            await page.wait_for_selector("script#__NEXT_DATA__", state="attached", timeout=10000)
                         break  # success
                     except Exception as e:
                         await asyncio.sleep(random.uniform(2, 5))
