@@ -31,6 +31,71 @@ class bcolors:
     BOLD = "\033[1m"
     UNDERLINE = "\033[4m"
 
+class RateLimited(Exception):
+    """Raised when the target responds with HTTP 429."""
+
+
+class AdaptiveLimiter:
+    """Concurrency limiter that backs off when a 429 is seen.
+
+    - On 429: halve the allowed concurrency (min 1) and pause every worker
+      for an exponentially growing cooldown.
+    - On success: slowly restore concurrency (+1 per `recover_after` successes)
+      and reset the backoff once back at full speed.
+    """
+
+    def __init__(self, max_workers=1, base_wait=30, max_wait=600, recover_after=5):
+        self.max_workers = max(1, max_workers)
+        self.limit = self.max_workers
+        self.active = 0
+        self.base_wait = base_wait
+        self.max_wait = max_wait
+        self.recover_after = recover_after
+        self.consecutive_429 = 0
+        self.successes = 0
+        self.cooldown_until = 0.0
+        self._cond = asyncio.Condition()
+
+    async def wait_cooldown(self):
+        while (remaining := self.cooldown_until - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
+
+    async def __aenter__(self):
+        async with self._cond:
+            await self._cond.wait_for(lambda: self.active < self.limit)
+            self.active += 1
+        await self.wait_cooldown()
+        return self
+
+    async def __aexit__(self, *exc):
+        async with self._cond:
+            self.active -= 1
+            self._cond.notify_all()
+
+    def report_429(self):
+        self.consecutive_429 += 1
+        self.successes = 0
+        self.limit = max(1, self.limit // 2)
+        wait = min(self.max_wait, self.base_wait * 2 ** (self.consecutive_429 - 1))
+        wait *= random.uniform(1.0, 1.5)
+        self.cooldown_until = max(self.cooldown_until, time.monotonic() + wait)
+        print(
+            f"{bcolors.WARNING}429 received. Concurrency -> {self.limit}, "
+            f"pausing {wait:.0f}s{bcolors.ESCAPE}"
+        )
+
+    async def report_success(self):
+        self.successes += 1
+        if self.limit < self.max_workers and self.successes >= self.recover_after:
+            self.successes = 0
+            async with self._cond:
+                self.limit += 1
+                self._cond.notify_all()
+            print(f"Concurrency restored -> {self.limit}")
+        if self.limit == self.max_workers:
+            self.consecutive_429 = 0
+
+
 proxy={"server": "http://0.tcp.in.ngrok.io:19905"}
 
 SCRAPER_MAPPING = {
@@ -52,7 +117,10 @@ async def get_text(page, selector):
     return await element.inner_text() if element else ""
 
 
-async def process_page(azure_cosmos, database_name, scraper_name, record):
+async def process_page(
+    azure_cosmos, database_name, scraper_name, record, limiter=None
+):
+    limiter = limiter or AdaptiveLimiter(1)
     url = record["url"]
     print(f"{bcolors.OKGREEN}URL: {url}{bcolors.ESCAPE}")
     try:
@@ -80,21 +148,37 @@ async def process_page(azure_cosmos, database_name, scraper_name, record):
             # await page.route("**/*.{woff,woff2,ttf,otf}", block_unwanted)  # Block fonts
 
             # Apply stealth mode
-            if scraper_name in ["letsdo_links", "classpass_links", "eventbrite_events"]:
+            if scraper_name in ["letsdo_links", "classpass_links"]:
                 wait_until = "networkidle"
             else:
                 wait_until = "domcontentloaded"
                 await stealth_async(page)
 
             try:
-                # --- Retry navigation ---
-                for attempt in range(3):
+                # --- Retry navigation (429 => back off and retry) ---
+                rate_limited = 0
+                attempt = 0
+                while True:
                     try:
-                        await page.goto(url, wait_until=wait_until, timeout=30000)
+                        response = await page.goto(url, wait_until=wait_until, timeout=30000)
+                        if response is not None and response.status == 429:
+                            raise RateLimited(f"429 for {url}")
+                        if scraper_name == "eventbrite_events":
+                            await page.wait_for_selector("script#__NEXT_DATA__", state="attached", timeout=10000)
+                        await limiter.report_success()
                         break  # success
+                    except RateLimited:
+                        limiter.report_429()
+                        rate_limited += 1
+                        if rate_limited > 5:
+                            # Leave record unprocessed so it is retried later
+                            print(f"Still rate limited on {url}; giving up for now")
+                            return
+                        await limiter.wait_cooldown()
                     except Exception as e:
+                        attempt += 1
                         await asyncio.sleep(random.uniform(2, 5))
-                        if attempt == 2:  # last try failed
+                        if attempt == 3:  # last try failed
                             print(f"Error navigating to {url}: {e}")
                             record["processed"] = True
                             record["error"] = f"Navigation error: {e}"
@@ -262,6 +346,7 @@ async def process_urls_concurrently(
 ):
     print(f"max_workers: {max_workers}")
     """Process URLs fetched from CosmosDB."""
+    limiter = AdaptiveLimiter(max_workers)
     async with azure_cosmos.client:
         try:
             while True:
@@ -283,12 +368,15 @@ async def process_urls_concurrently(
                 print(
                     f"{bcolors.FAIL}Records Fetch: {round(t2_batch-t1_batch, 2)} sec.{bcolors.ESCAPE}"
                 )
-                semaphore = asyncio.Semaphore(max_workers)
 
                 async def process_with_semaphore(record):
-                    async with semaphore:
+                    async with limiter:
                         await process_page(
-                            azure_cosmos, os.getenv("DATABASE_ID"), scraper_name, record
+                            azure_cosmos,
+                            os.getenv("DATABASE_ID"),
+                            scraper_name,
+                            record,
+                            limiter,
                         )
 
                 # Create tasks with concurrency control
